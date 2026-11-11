@@ -160,6 +160,20 @@ async function uploadToMux({ filepath, mimetype, originalFilename, tokenId, toke
 // ---- Express Setup
 
 const app = express();
+
+// ---- Security hardening (CASA): safe, header-only changes ------------------------------------------
+// Do not advertise the framework.
+app.disable('x-powered-by');
+// Render (behind Cloudflare) terminates TLS, so Express must trust the proxy to know the request was HTTPS.
+// Only req.protocol / req.secure / req.ip change; nothing in this file builds URLs from them.
+app.set('trust proxy', 1);
+// HSTS: browsers must use HTTPS for this host from now on. The service only answers on HTTPS.
+app.use((req, res, next) => {
+  res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  next();
+});
+
 app.use(cors({ origin: '*', credentials: false }));
 // Modified Body Parser to save the raw buffer for Facebook Webhook verification
 app.use(bodyParser.json({ 
@@ -175,7 +189,10 @@ app.use(session({
   resave: false,
   saveUninitialized: true,
   cookie: {
-    secure: false,
+    // 'auto' = Secure whenever the request arrived over HTTPS (needs `trust proxy`, set above). Unlike `true`, it
+    // can never stop the cookie from being set if proxy detection fails, so the OAuth flows keep working.
+    secure: 'auto',
+    httpOnly: true,
     sameSite: 'lax',
     maxAge: 24 * 60 * 60 * 1000
   }
@@ -205,6 +222,25 @@ const options = {
   debug: true,
   uploadUrls: ['.*']
 };
+
+// Optional CORS allow-list for Uppy Companion. By default Companion answers ANY origin with credentials allowed
+// (it reflects the caller's Origin). Set COMPANION_CORS_ORIGINS in Render to restrict it, for example:
+//   COMPANION_CORS_ORIGINS=https://upward.page,*.upward.page,https://www.customer-site.com
+// Entries are exact origins or "*.domain.com" wildcards (https only). When the variable is empty or unset nothing
+// changes, so deploying this file alone cannot break uploads.
+function parseCorsOrigins(value) {
+  const entries = String(value || '').split(',').map((s) => s.trim()).filter(Boolean);
+  if (!entries.length) return null;
+  return entries.map((entry) => {
+    if (entry.startsWith('*.')) {
+      const domain = entry.slice(2).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp('^https://([a-z0-9-]+\\.)*' + domain + '$', 'i');
+    }
+    return entry;
+  });
+}
+const corsOrigins = parseCorsOrigins(process.env.COMPANION_CORS_ORIGINS);
+if (corsOrigins) options.corsOrigins = corsOrigins;
 
 const { app: companionApp } = companion.app(options);
 app.use(companionApp);
