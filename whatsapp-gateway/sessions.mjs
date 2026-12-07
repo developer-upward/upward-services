@@ -1,0 +1,198 @@
+// One linked-device WhatsApp session per Upward social account. Holds the socket, the pairing state (QR or code),
+// the member's group list and the send queue. Credentials live only in DATA_DIR/<sessionId> on this service's disk.
+import { mkdir, readFile, rm, writeFile, readdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import { Pacer, IdempotencyStore, BusyError } from './pacing.mjs';
+
+const GROUP_JID = /^[0-9]{5,20}(-[0-9]{5,20})?@g\.us$/;
+const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const GROUPS_TTL_MS = 10 * 60_000;
+const MAX_QR_REFRESHES = 6;
+const MAX_RECONNECTS = 8;
+
+export class GatewayFailure extends Error {
+  constructor(code, status) { super(code); this.code = code; this.status = status; }
+}
+
+export class SessionManager {
+  constructor({ dataDir, maxSessions, pacing, onEvent, log = console, loadBaileys }) {
+    Object.assign(this, { dataDir, maxSessions, pacing, onEvent, log });
+    this.loadBaileys = loadBaileys ?? (() => import('@whiskeysockets/baileys'));
+    this.sessions = new Map();
+    this.restoring = false;
+  }
+
+  validId(id) { return typeof id === 'string' && SESSION_ID.test(id); }
+  dir(id) { return join(this.dataDir, id); }
+
+  async restoreAll() {
+    this.restoring = true;
+    try { await this.restoreStored(); } finally { this.restoring = false; }
+  }
+
+  async restoreStored() {
+    await mkdir(this.dataDir, { recursive: true });
+    const ids = (await readdir(this.dataDir, { withFileTypes: true })).filter(e => e.isDirectory() && this.validId(e.name)).map(e => e.name);
+    // Staggered so a restart does not open hundreds of sockets in the same second.
+    for (const id of ids) {
+      try {
+        const creds = JSON.parse(await readFile(join(this.dir(id), 'creds.json'), 'utf8'));
+        if (creds?.registered) await this.open(id, { mode: 'qr' });
+        else await rm(this.dir(id), { recursive: true, force: true });
+      } catch { await rm(this.dir(id), { recursive: true, force: true }).catch(() => undefined); }
+      await new Promise(r => setTimeout(r, 750));
+    }
+    this.log.info(`[gateway] restored ${this.sessions.size} session(s)`);
+  }
+
+  snapshot(id) {
+    const s = this.sessions.get(id);
+    if (!s) return null;
+    return { state: s.state, ...(s.state === 'qr' && s.qr ? { qr: s.qr, qrSeq: s.qrSeq } : {}), ...(s.state === 'code' && s.code ? { code: s.code } : {}), ...(s.jid ? { jid: s.jid, phone: s.phone, ...(s.name ? { name: s.name } : {}) } : {}) };
+  }
+  count() { return this.sessions.size; }
+  /** While stored sessions are still reconnecting after a restart, a missing session may only be late, not gone. */
+  missing() { return this.restoring ? new GatewayFailure('starting', 503) : new GatewayFailure('no_session', 404); }
+
+  /** Starts pairing for a new session (or resumes a stored one). */
+  async start(id, { mode, phone }) {
+    if (!this.validId(id)) throw new GatewayFailure('bad_session', 400);
+    const existing = this.sessions.get(id);
+    if (existing && existing.state === 'open') return this.snapshot(id);
+    if (existing) await this.close(id, { erase: false });
+    if (!this.sessions.has(id) && this.sessions.size >= this.maxSessions) throw new GatewayFailure('capacity', 503);
+    await this.open(id, { mode, phone });
+    return this.snapshot(id);
+  }
+
+  async open(id, { mode, phone }) {
+    const baileys = await this.loadBaileys();
+    const makeWASocket = baileys.default ?? baileys.makeWASocket;
+    const { useMultiFileAuthState, DisconnectReason, Browsers, fetchLatestBaileysVersion } = baileys;
+    await mkdir(this.dir(id), { recursive: true });
+    const { state, saveCreds } = await useMultiFileAuthState(this.dir(id));
+    const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: undefined }));
+    const sentPath = join(this.dir(id), 'sent.json');
+    let entries = [];
+    try { entries = JSON.parse(await readFile(sentPath, 'utf8')); } catch { /* first run */ }
+    const record = this.sessions.get(id) ?? {
+      id, state: 'starting', qr: null, qrSeq: 0, code: null, jid: null, phone: null, name: null, sock: null, groups: null, groupsAt: 0, reconnects: 0,
+      mode, phone_hint: phone ?? null, wasRegistered: Boolean(state.creds?.registered),
+      pacer: new Pacer(this.pacing), sent: new IdempotencyStore({ entries }), sentPath,
+    };
+    Object.assign(record, { mode, phone_hint: phone ?? record.phone_hint, state: 'starting', qr: null, code: null });
+    this.sessions.set(id, record);
+
+    const sock = makeWASocket({ ...(version ? { version } : {}), auth: state, browser: Browsers.macOS('Upward'), printQRInTerminal: false, syncFullHistory: false, markOnlineOnConnect: false, generateHighQualityLinkPreview: false });
+    record.sock = sock;
+    sock.ev.on('creds.update', saveCreds);
+    sock.ev.on('connection.update', async update => {
+      if (record.sock !== sock) return;
+      const { connection, lastDisconnect, qr } = update;
+      if (qr) {
+        if (record.mode === 'code' && record.phone_hint && !state.creds.registered) {
+          if (!record.code) {
+            try { const raw = await sock.requestPairingCode(record.phone_hint); record.code = `${raw.slice(0, 4)}-${raw.slice(4)}`; record.state = 'code'; this.tell(id, 'pairing'); }
+            catch (e) { this.log.warn(`[gateway] ${id} pairing code failed: ${e?.message ?? 'error'}`); }
+          }
+        } else {
+          record.qrSeq += 1; record.qr = qr; record.state = 'qr';
+          if (record.qrSeq > MAX_QR_REFRESHES) { this.log.info(`[gateway] ${id} pairing timed out`); await this.close(id, { erase: !record.wasRegistered }); }
+          else this.tell(id, 'pairing');
+        }
+      }
+      if (connection === 'open') {
+        record.state = 'open'; record.qr = null; record.code = null; record.reconnects = 0; record.wasRegistered = true;
+        record.jid = sock.user?.id ?? null; record.phone = (record.jid ?? '').split(':')[0].split('@')[0] || null; record.name = sock.user?.name ?? null;
+        this.log.info(`[gateway] ${id} open`);
+        this.tell(id, 'open');
+      }
+      if (connection === 'close') {
+        const status = lastDisconnect?.error?.output?.statusCode;
+        if (status === DisconnectReason.loggedOut) {
+          const wasLinked = record.wasRegistered;
+          await this.close(id, { erase: true, notify: wasLinked ? 'logged_out' : null, state: 'logged_out' });
+        } else if (record.state === 'closed') {
+          // closed on purpose
+        } else if (record.reconnects >= MAX_RECONNECTS) {
+          record.state = 'closed'; this.log.warn(`[gateway] ${id} gave up reconnecting`);
+        } else {
+          record.reconnects += 1;
+          // 515 (restart required) is normal right after pairing; other drops back off.
+          const delay = status === DisconnectReason.restartRequired ? 500 : Math.min(60_000, 2000 * 2 ** record.reconnects);
+          record.state = 'starting';
+          setTimeout(() => { if (this.sessions.get(id) === record && record.state === 'starting') this.open(id, { mode: record.mode, phone: record.phone_hint }).catch(() => { record.state = 'closed'; }); }, delay);
+        }
+      }
+    });
+  }
+
+  /** Tells the app a new pairing code is ready or the link opened, so the open dialog re-reads once (no polling). */
+  tell(id, event) { void Promise.resolve(this.onEvent?.(id, event)).catch(() => undefined); }
+
+  async close(id, { erase, notify = null, state = 'closed' }) {
+    const s = this.sessions.get(id);
+    if (s) {
+      s.state = state;
+      const sock = s.sock; s.sock = null;
+      try { sock?.end?.(undefined); } catch { /* already closed */ }
+      if (erase) this.sessions.delete(id);
+    }
+    if (erase) await rm(this.dir(id), { recursive: true, force: true }).catch(() => undefined);
+    if (notify) await this.onEvent(id, notify).catch(() => undefined);
+  }
+
+  /** Unlinks the device at WhatsApp, then erases everything stored for it. */
+  async logout(id) {
+    if (!this.validId(id)) throw new GatewayFailure('bad_session', 400);
+    const s = this.sessions.get(id);
+    if (s?.sock && s.state === 'open') { try { await s.sock.logout(); } catch { /* the phone may already have unlinked it */ } }
+    await this.close(id, { erase: true });
+  }
+
+  async groups(id, { refresh = false } = {}) {
+    const s = this.sessions.get(id);
+    if (!s) throw this.missing();
+    if (s.state !== 'open' || !s.sock) throw new GatewayFailure('not_open', 409);
+    if (!refresh && s.groups && Date.now() - s.groupsAt < GROUPS_TTL_MS) return s.groups;
+    const all = await s.sock.groupFetchAllParticipating();
+    const me = (s.jid ?? '').split(':')[0].split('@')[0];
+    s.groups = Object.values(all).filter(g => GROUP_JID.test(g.id)).map(g => {
+      const admin = (g.participants ?? []).some(p => (p.id ?? '').split(':')[0].split('@')[0] === me && (p.admin === 'admin' || p.admin === 'superadmin'));
+      return { id: g.id, subject: String(g.subject ?? '').slice(0, 300), size: Number(g.size ?? g.participants?.length ?? 0), canSend: !g.announce || admin };
+    });
+    s.groupsAt = Date.now();
+    return s.groups;
+  }
+
+  /** One group message, paced. Returns the WhatsApp message id; repeated keys return the first send. */
+  async send(id, { idempotencyKey, groupId, text, image }) {
+    const s = this.sessions.get(id);
+    if (!s) throw this.missing();
+    if (!GROUP_JID.test(groupId)) throw new GatewayFailure('bad_group', 400);
+    if (typeof idempotencyKey !== 'string' || idempotencyKey.length < 8 || idempotencyKey.length > 100) throw new GatewayFailure('bad_key', 400);
+    return s.sent.once(idempotencyKey, async () => {
+      if (s.state !== 'open' || !s.sock) throw new GatewayFailure('not_open', 409);
+      let buffer = null;
+      if (image) {
+        buffer = Buffer.from(String(image.base64 ?? ''), 'base64');
+        if (!buffer.length || buffer.length > 6_000_000) throw new GatewayFailure('too_large', 413);
+      }
+      const known = await this.groups(id);
+      if (!known.some(g => g.id === groupId && g.canSend)) throw new GatewayFailure('not_in_group', 403);
+      try {
+        return await s.pacer.run(async () => {
+          if (s.state !== 'open' || !s.sock) throw new GatewayFailure('not_open', 409);
+          // A short typing indicator, like a person composing the post.
+          await s.sock.sendPresenceUpdate('composing', groupId).catch(() => undefined);
+          await new Promise(r => setTimeout(r, Math.min(2500, 300 + String(text ?? '').length * 8)));
+          const sent = await s.sock.sendMessage(groupId, buffer ? { image: buffer, caption: String(text ?? '') } : { text: String(text ?? '') });
+          await s.sock.sendPresenceUpdate('paused', groupId).catch(() => undefined);
+          const messageId = sent?.key?.id;
+          if (!messageId) throw new GatewayFailure('no_receipt', 502);
+          return { messageId };
+        });
+      } catch (e) { if (e instanceof BusyError) throw new GatewayFailure('busy', 429); throw e; }
+    }, () => writeFile(s.sentPath, JSON.stringify(s.sent)).catch(() => undefined));
+  }
+}
