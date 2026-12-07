@@ -174,6 +174,11 @@ app.use((req, res, next) => {
   next();
 });
 
+// ---- WhatsApp gateway (Socializer → WhatsApp groups) --------------------------------------------------------
+// Signed API for the app at /whatsapp-gateway. Mounted before the body parser, session and Companion middleware so
+// the signed body arrives untouched and no session cookie is set. Off (503) until WHATSAPP_GATEWAY_SECRET is set.
+require('./whatsapp-gateway/mount.cjs').mountWhatsAppGateway(app);
+
 app.use(cors({ origin: '*', credentials: false }));
 // Modified Body Parser to save the raw buffer for Facebook Webhook verification
 app.use(bodyParser.json({ 
