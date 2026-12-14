@@ -5,6 +5,9 @@ import { join } from 'node:path';
 import { Pacer, IdempotencyStore, BusyError } from './pacing.mjs';
 
 const GROUP_JID = /^[0-9]{5,20}(-[0-9]{5,20})?@g\.us$/;
+const CHANNEL_JID = /^[0-9]{5,30}@newsletter$/;
+const CONTACT_JID = /^[1-9][0-9]{6,14}@s\.whatsapp\.net$/;
+const INVITE = /^[A-Za-z0-9_-]{10,60}$/;
 const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const GROUPS_TTL_MS = 10 * 60_000;
 const MAX_QR_REFRESHES = 6;
@@ -165,11 +168,34 @@ export class SessionManager {
     return s.groups;
   }
 
-  /** One group message, paced. Returns the WhatsApp message id; repeated keys return the first send. */
+  /** A channel from its invite code: its id and name. Posting works only for channels this number owns or admins. */
+  async channel(id, invite) {
+    const s = this.sessions.get(id);
+    if (!s) throw this.missing();
+    if (s.state !== 'open' || !s.sock) throw new GatewayFailure('not_open', 409);
+    if (!INVITE.test(String(invite ?? ''))) throw new GatewayFailure('bad_channel', 400);
+    const meta = await s.sock.newsletterMetadata('invite', invite).catch(() => null);
+    if (!meta?.id || !CHANNEL_JID.test(meta.id)) throw new GatewayFailure('no_channel', 404);
+    return { id: meta.id, name: String(meta.name ?? meta.thread_metadata?.name ?? '').slice(0, 300), subscribers: Number(meta.subscribers ?? 0) || 0 };
+  }
+
+  /** Whether a phone number is on WhatsApp, and its chat id. */
+  async contact(id, phone) {
+    const s = this.sessions.get(id);
+    if (!s) throw this.missing();
+    if (s.state !== 'open' || !s.sock) throw new GatewayFailure('not_open', 409);
+    const digits = String(phone ?? '').replace(/\D/g, '');
+    if (!/^[1-9][0-9]{6,14}$/.test(digits)) throw new GatewayFailure('bad_phone', 400);
+    const [hit] = (await s.sock.onWhatsApp(`${digits}@s.whatsapp.net`).catch(() => [])) ?? [];
+    return hit?.exists ? { id: `${digits}@s.whatsapp.net`, exists: true } : { id: null, exists: false };
+  }
+
+  /** One message to a group, a channel or a contact, paced. Returns the WhatsApp message id; repeated keys return the first send. */
   async send(id, { idempotencyKey, groupId, text, image }) {
     const s = this.sessions.get(id);
     if (!s) throw this.missing();
-    if (!GROUP_JID.test(groupId)) throw new GatewayFailure('bad_group', 400);
+    const kind = GROUP_JID.test(groupId) ? 'group' : CHANNEL_JID.test(groupId) ? 'channel' : CONTACT_JID.test(groupId) ? 'contact' : null;
+    if (!kind) throw new GatewayFailure('bad_group', 400);
     if (typeof idempotencyKey !== 'string' || idempotencyKey.length < 8 || idempotencyKey.length > 100) throw new GatewayFailure('bad_key', 400);
     return s.sent.once(idempotencyKey, async () => {
       if (s.state !== 'open' || !s.sock) throw new GatewayFailure('not_open', 409);
@@ -178,16 +204,21 @@ export class SessionManager {
         buffer = Buffer.from(String(image.base64 ?? ''), 'base64');
         if (!buffer.length || buffer.length > 6_000_000) throw new GatewayFailure('too_large', 413);
       }
-      const known = await this.groups(id);
-      if (!known.some(g => g.id === groupId && g.canSend)) throw new GatewayFailure('not_in_group', 403);
+      if (kind === 'group') {
+        const known = await this.groups(id);
+        if (!known.some(g => g.id === groupId && g.canSend)) throw new GatewayFailure('not_in_group', 403);
+      } else if (kind === 'contact') {
+        const [hit] = (await s.sock.onWhatsApp(groupId).catch(() => [])) ?? [];
+        if (!hit?.exists) throw new GatewayFailure('not_on_whatsapp', 404);
+      }
       try {
         return await s.pacer.run(async () => {
           if (s.state !== 'open' || !s.sock) throw new GatewayFailure('not_open', 409);
-          // A short typing indicator, like a person composing the post.
-          await s.sock.sendPresenceUpdate('composing', groupId).catch(() => undefined);
+          // A short typing indicator, like a person composing the post (channels have none).
+          if (kind !== 'channel') await s.sock.sendPresenceUpdate('composing', groupId).catch(() => undefined);
           await new Promise(r => setTimeout(r, Math.min(2500, 300 + String(text ?? '').length * 8)));
           const sent = await s.sock.sendMessage(groupId, buffer ? { image: buffer, caption: String(text ?? '') } : { text: String(text ?? '') });
-          await s.sock.sendPresenceUpdate('paused', groupId).catch(() => undefined);
+          if (kind !== 'channel') await s.sock.sendPresenceUpdate('paused', groupId).catch(() => undefined);
           const messageId = sent?.key?.id;
           if (!messageId) throw new GatewayFailure('no_receipt', 502);
           return { messageId };
