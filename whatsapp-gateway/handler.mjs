@@ -59,7 +59,7 @@ export function createWhatsAppGateway({ secret, appEventsUrl = '', dataDir = './
       const authentic = verifyRequest(secret, { timestamp: req.headers['x-upward-timestamp'], signature: req.headers['x-upward-signature'], method: req.method, path: url.pathname + url.search, body: raw });
       if (!authentic) return send(res, 401, { error: 'unauthorized' });
       const body = raw ? JSON.parse(raw) : {};
-      const parts = url.pathname.split('/').filter(Boolean); // v1 sessions [id] [groups|messages]
+      const parts = url.pathname.split('/').filter(Boolean); // v1 sessions [id] [groups|messages|channels|contacts]
       if (parts[0] !== 'v1' || parts[1] !== 'sessions') return send(res, 404, { error: 'not_found' });
       const id = parts[2];
 
@@ -73,6 +73,8 @@ export function createWhatsAppGateway({ secret, appEventsUrl = '', dataDir = './
       if (req.method === 'GET' && !parts[3]) { const snap = manager.snapshot(id); return snap ? send(res, 200, snap) : send(res, 404, { error: 'no_session' }); }
       if (req.method === 'GET' && parts[3] === 'groups') return send(res, 200, { groups: await manager.groups(id, { refresh: true }) });
       if (req.method === 'POST' && parts[3] === 'messages') return send(res, 200, await manager.send(id, body));
+      if (req.method === 'POST' && parts[3] === 'channels') return send(res, 200, await manager.channel(id, body.invite));
+      if (req.method === 'POST' && parts[3] === 'contacts') return send(res, 200, await manager.contact(id, body.phone));
       if (req.method === 'DELETE' && !parts[3]) { await manager.logout(id); return send(res, 200, { ok: true }); }
       return send(res, 404, { error: 'not_found' });
     } catch (e) {
