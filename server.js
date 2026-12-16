@@ -174,6 +174,11 @@ app.use((req, res, next) => {
   next();
 });
 
+// ---- Sign-in in the same tab when pop-ups are blocked -------------------------------------------------------
+// When the browser refuses the sign-in window, the app uses its own tab and this sends it back with the result.
+// Must stay above every sign-in route. Pop-up sign-ins are not changed. Check: GET /login/same-window
+require('./same-window-return.cjs').installSameWindowReturn(app);
+
 // ---- WhatsApp gateway (Socializer → WhatsApp groups) --------------------------------------------------------
 // Signed API for the app at /whatsapp-gateway. Mounted before the body parser, session and Companion middleware so
 // the signed body arrives untouched and no session cookie is set. Off (503) until WHATSAPP_GATEWAY_SECRET is set.
