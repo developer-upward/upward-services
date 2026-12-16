@@ -179,6 +179,15 @@ app.use((req, res, next) => {
 // Must stay above every sign-in route. Pop-up sign-ins are not changed. Check: GET /login/same-window
 require('./same-window-return.cjs').installSameWindowReturn(app);
 
+// ---- Cancelled sign-ins -------------------------------------------------------------------------------------
+// A provider that the person cancels on comes back with ?error=... and no code. Say so in plain words instead of
+// trying the missing code (which showed "Request failed with status code 401"). Returns null when a code arrived.
+function signInProblem(params) {
+  const { code, error } = params || {};
+  if (error) return /denied|cancel/i.test(String(error)) ? 'Sign-in was cancelled.' : 'The sign-in did not finish. Please try again.';
+  return code ? null : 'The sign-in did not finish. Please try again.';
+}
+
 // ---- WhatsApp gateway (Socializer → WhatsApp groups) --------------------------------------------------------
 // Signed API for the app at /whatsapp-gateway. Mounted before the body parser, session and Companion middleware so
 // the signed body arrives untouched and no session cookie is set. Off (503) until WHATSAPP_GATEWAY_SECRET is set.
@@ -644,6 +653,9 @@ app.get('/login/google/callback', async (req, res) => {
   const memberUniqueId = decodedState.memberUniqueId;
 
   try {
+    const problem = signInProblem(req.query);
+    if (problem) throw new Error(problem);
+
     // 1. Re-fetch Credentials
     const creds = await getGoogleCalendarCredentials(memberUniqueId);
 
@@ -913,7 +925,7 @@ app.get('/login/zoom/callback', async (req, res) => {
   }
 
   if (error) {
-    const safeMsg = (error_description || error).replace(/'/g, "\\'");
+    const safeMsg = signInProblem(req.query);
     return res.send(`
       <!DOCTYPE html>
       <html>
@@ -1156,7 +1168,7 @@ app.get('/login/zoom/callback/v2', async (req, res) => {
   }
 
   if (error) {
-    const safeMsg = (error_description || error).replace(/'/g, "\\'");
+    const safeMsg = signInProblem(req.query);
     return res.send(`
       <!DOCTYPE html>
       <html>
@@ -1905,6 +1917,9 @@ app.get('/login/google-analytics/callback', async (req, res) => {
   const memberUniqueId = decodedState.memberUniqueId;
 
   try {
+    const problem = signInProblem(req.query);
+    if (problem) throw new Error(problem);
+
     // 1. Re-fetch Credentials
     const creds = await getGoogleAnalyticsCredentials(memberUniqueId);
 
@@ -2180,6 +2195,9 @@ app.get('/login/google/meet/callback', async (req, res) => {
   const memberUniqueId = decodedState.memberUniqueId;
 
   try {
+    const problem = signInProblem(req.query);
+    if (problem) throw new Error(problem);
+
     // 1. Re-fetch Credentials (so we use the correct Client ID/Secret/RedirectURI)
     const creds = await getGoogleMeetCredentials(memberUniqueId);
 
@@ -2433,6 +2451,9 @@ app.get('/login/google/oauth/callback', async (req, res) => {
   const memberUniqueId = decodedState.memberUniqueId;
 
   try {
+    const problem = signInProblem(req.query);
+    if (problem) throw new Error(problem);
+
     // 1. Re-fetch Credentials
     const creds = await getGoogleLoginCredentials(memberUniqueId);
 
@@ -2702,6 +2723,9 @@ app.get('/login/facebook/oauth/callback', async (req, res) => {
   const memberUniqueId = decodedState.memberUniqueId;
 
   try {
+    const problem = signInProblem(req.query);
+    if (problem) throw new Error(problem);
+
     // 1. Re-fetch Credentials (to get correct app_id/secret/redirect_uri)
     const creds = await getFacebookLoginCredentials(memberUniqueId);
 
@@ -2883,6 +2907,29 @@ app.post('/login/apple/callback', express.urlencoded({ extended: true }), (req, 
   const origin = verifyAppleState(stateToken);
   if (!origin) return res.status(400).send('Invalid state token');
   res.clearCookie(APPLE_COOKIE_NAME);
+
+  const problem = signInProblem(req.body);
+  if (problem) {
+    return res.send(`
+      <!DOCTYPE html>
+      <html>
+      <head>
+        <title>Apple sign-in</title>
+        <script>
+          window.opener && window.opener.postMessage({
+            source: 'companion-apple-login',
+            status: 'error',
+            error: '${problem}'
+          }, '${origin}');
+          window.close();
+        </script>
+      </head>
+      <body>
+        <p>${problem} You can close this window.</p>
+      </body>
+      </html>
+    `);
+  }
 
   // Extract user info
   let first_name = "", last_name = "", email = "", picture = null;
@@ -3105,6 +3152,9 @@ app.get('/login/linkedin/callback', async (req, res) => {
   const memberUniqueId = decodedState.memberUniqueId;
 
   try {
+    const problem = signInProblem(req.query);
+    if (problem) throw new Error(problem);
+
     // 1. Re-fetch Credentials (to get correct client_id/secret/redirect_uri)
     const creds = await getLinkedinLoginCredentials(memberUniqueId);
 
@@ -3320,6 +3370,9 @@ app.get('/login/gdrive_picker/callback', async (req, res) => {
   res.clearCookie(CONFIG_GDRIVE_PICKER.COOKIE_NAME);
 
   try {
+    const problem = signInProblem(req.query);
+    if (problem) throw new Error(problem);
+
     const { tokens } = await gdriveOauth2Client.getToken(code);
     const access_token = tokens.access_token;
 
@@ -3759,6 +3812,9 @@ app.get('/login/facebook-pages/oauth/callback', async (req, res) => {
   const memberUniqueId = decodedState.memberUniqueId;
 
   try {
+    const problem = signInProblem(req.query);
+    if (problem) throw new Error(problem);
+
     const creds = await getFacebookPagesCredentials(memberUniqueId);
 
     // Short-lived access token (v25.0)
@@ -5588,6 +5644,9 @@ app.get('/login/google/mailbox/callback', async (req, res) => {
   const memberUniqueId = decodedState.memberUniqueId;
 
   try {
+    const problem = signInProblem(req.query);
+    if (problem) throw new Error(problem);
+
     // 1. Re-fetch Dynamic Credentials
     const creds = await getGoogleMailboxCredentials(memberUniqueId);
 
@@ -5776,6 +5835,7 @@ function safeError(error) {
 
 // Curated, credential-free guidance for the failures an owner can actually act on.
 const CONNECTION_HINTS = {
+  access_denied: 'Sign-in was cancelled.',
   offline_access_permission_missing: 'Microsoft did not grant "Offline access" (offline_access), so no refresh token was issued. In the Entra app registration: API permissions -> Add a permission -> Microsoft Graph -> Delegated -> Offline access -> offline_access -> Add permissions, then reconnect the mailbox.',
   offline_access_not_granted: 'Microsoft withheld the refresh token even after full consent. Reconnect the mailbox and approve every requested permission, or try a different mailbox account.',
   required_scope_not_granted: 'Microsoft did not grant every permission Upward requested. Reconnect and approve all requested permissions.',
