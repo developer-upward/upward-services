@@ -17,12 +17,20 @@ export class GatewayFailure extends Error {
   constructor(code, status) { super(code); this.code = code; this.status = status; }
 }
 
+/**
+ * Whether stored keys belong to a linked phone. `registered` alone is not enough: Baileys sets it only for pairing-code
+ * links, so a number linked by QR keeps `registered: false` for life. Both kinds get `account` once the phone confirms.
+ */
+export function isLinked(creds) { return Boolean(creds?.registered || (creds?.account && creds?.me?.id)); }
+
 export class SessionManager {
   constructor({ dataDir, maxSessions, pacing, onEvent, log = console, loadBaileys }) {
     Object.assign(this, { dataDir, maxSessions, pacing, onEvent, log });
     this.loadBaileys = loadBaileys ?? (() => import('@whiskeysockets/baileys'));
     this.sessions = new Map();
     this.restoring = false;
+    /** Linked sessions whose keys are still on disk but could not be opened at start-up. */
+    this.unopened = new Set();
   }
 
   validId(id) { return typeof id === 'string' && SESSION_ID.test(id); }
@@ -38,11 +46,14 @@ export class SessionManager {
     const ids = (await readdir(this.dataDir, { withFileTypes: true })).filter(e => e.isDirectory() && this.validId(e.name)).map(e => e.name);
     // Staggered so a restart does not open hundreds of sockets in the same second.
     for (const id of ids) {
-      try {
-        const creds = JSON.parse(await readFile(join(this.dir(id), 'creds.json'), 'utf8'));
-        if (creds?.registered) await this.open(id, { mode: 'qr' });
-        else await rm(this.dir(id), { recursive: true, force: true });
-      } catch { await rm(this.dir(id), { recursive: true, force: true }).catch(() => undefined); }
+      // Only a pairing that never finished is erased. A linked number's keys stay on disk whatever goes wrong here:
+      // erasing them would silently unlink the member.
+      let linked = true;
+      try { linked = isLinked(JSON.parse(await readFile(join(this.dir(id), 'creds.json'), 'utf8'))); }
+      catch (e) { if (e?.code === 'ENOENT') linked = false; else { this.unopened.add(id); this.log.warn(`[gateway] ${id} keys could not be read`); continue; } }
+      if (!linked) { await rm(this.dir(id), { recursive: true, force: true }).catch(() => undefined); continue; }
+      try { await this.open(id, { mode: 'qr' }); }
+      catch (e) { this.unopened.add(id); this.log.warn(`[gateway] ${id} could not be restored: ${e?.message ?? 'error'}`); }
       await new Promise(r => setTimeout(r, 750));
     }
     this.log.info(`[gateway] restored ${this.sessions.size} session(s)`);
@@ -54,8 +65,8 @@ export class SessionManager {
     return { state: s.state, ...(s.state === 'qr' && s.qr ? { qr: s.qr, qrSeq: s.qrSeq } : {}), ...(s.state === 'code' && s.code ? { code: s.code } : {}), ...(s.jid ? { jid: s.jid, phone: s.phone, ...(s.name ? { name: s.name } : {}) } : {}) };
   }
   count() { return this.sessions.size; }
-  /** While stored sessions are still reconnecting after a restart, a missing session may only be late, not gone. */
-  missing() { return this.restoring ? new GatewayFailure('starting', 503) : new GatewayFailure('no_session', 404); }
+  /** While stored sessions are still reconnecting (or could not be opened yet), a missing session is late, not gone. */
+  missing(id) { return this.restoring || this.unopened.has(id) ? new GatewayFailure('starting', 503) : new GatewayFailure('no_session', 404); }
 
   /** Starts pairing for a new session (or resumes a stored one). */
   async start(id, { mode, phone }) {
@@ -80,11 +91,12 @@ export class SessionManager {
     try { entries = JSON.parse(await readFile(sentPath, 'utf8')); } catch { /* first run */ }
     const record = this.sessions.get(id) ?? {
       id, state: 'starting', qr: null, qrSeq: 0, code: null, jid: null, phone: null, name: null, sock: null, groups: null, groupsAt: 0, reconnects: 0,
-      mode, phone_hint: phone ?? null, wasRegistered: Boolean(state.creds?.registered),
+      mode, phone_hint: phone ?? null, wasRegistered: isLinked(state.creds),
       pacer: new Pacer(this.pacing), sent: new IdempotencyStore({ entries }), sentPath,
     };
     Object.assign(record, { mode, phone_hint: phone ?? record.phone_hint, state: 'starting', qr: null, code: null });
     this.sessions.set(id, record);
+    this.unopened.delete(id);
 
     const sock = makeWASocket({ ...(version ? { version } : {}), auth: state, browser: Browsers.macOS('Upward'), printQRInTerminal: false, syncFullHistory: false, markOnlineOnConnect: false, generateHighQualityLinkPreview: false });
     record.sock = sock;
@@ -141,7 +153,7 @@ export class SessionManager {
       try { sock?.end?.(undefined); } catch { /* already closed */ }
       if (erase) this.sessions.delete(id);
     }
-    if (erase) await rm(this.dir(id), { recursive: true, force: true }).catch(() => undefined);
+    if (erase) { this.unopened.delete(id); await rm(this.dir(id), { recursive: true, force: true }).catch(() => undefined); }
     if (notify) await this.onEvent(id, notify).catch(() => undefined);
   }
 
@@ -155,7 +167,7 @@ export class SessionManager {
 
   async groups(id, { refresh = false } = {}) {
     const s = this.sessions.get(id);
-    if (!s) throw this.missing();
+    if (!s) throw this.missing(id);
     if (s.state !== 'open' || !s.sock) throw new GatewayFailure('not_open', 409);
     if (!refresh && s.groups && Date.now() - s.groupsAt < GROUPS_TTL_MS) return s.groups;
     const all = await s.sock.groupFetchAllParticipating();
@@ -171,7 +183,7 @@ export class SessionManager {
   /** A channel from its invite code: its id and name. Posting works only for channels this number owns or admins. */
   async channel(id, invite) {
     const s = this.sessions.get(id);
-    if (!s) throw this.missing();
+    if (!s) throw this.missing(id);
     if (s.state !== 'open' || !s.sock) throw new GatewayFailure('not_open', 409);
     if (!INVITE.test(String(invite ?? ''))) throw new GatewayFailure('bad_channel', 400);
     const meta = await s.sock.newsletterMetadata('invite', invite).catch(() => null);
@@ -182,7 +194,7 @@ export class SessionManager {
   /** Whether a phone number is on WhatsApp, and its chat id. */
   async contact(id, phone) {
     const s = this.sessions.get(id);
-    if (!s) throw this.missing();
+    if (!s) throw this.missing(id);
     if (s.state !== 'open' || !s.sock) throw new GatewayFailure('not_open', 409);
     const digits = String(phone ?? '').replace(/\D/g, '');
     if (!/^[1-9][0-9]{6,14}$/.test(digits)) throw new GatewayFailure('bad_phone', 400);
@@ -193,7 +205,7 @@ export class SessionManager {
   /** One message to a group, a channel or a contact, paced. Returns the WhatsApp message id; repeated keys return the first send. */
   async send(id, { idempotencyKey, groupId, text, image }) {
     const s = this.sessions.get(id);
-    if (!s) throw this.missing();
+    if (!s) throw this.missing(id);
     const kind = GROUP_JID.test(groupId) ? 'group' : CHANNEL_JID.test(groupId) ? 'channel' : CONTACT_JID.test(groupId) ? 'contact' : null;
     if (!kind) throw new GatewayFailure('bad_group', 400);
     if (typeof idempotencyKey !== 'string' || idempotencyKey.length < 8 || idempotencyKey.length > 100) throw new GatewayFailure('bad_key', 400);
