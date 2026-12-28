@@ -13,6 +13,14 @@ const GROUPS_TTL_MS = 10 * 60_000;
 const MAX_QR_REFRESHES = 6;
 const MAX_RECONNECTS = 8;
 
+/**
+ * Answers Baileys' "was this message already asked for again?" with yes, always. For an incoming message it cannot read,
+ * Baileys asks the member's phone to send it again; WhatsApp can refuse that, and Baileys leaves the refusal unhandled,
+ * which stopped the whole service about 500 times from 2026-12-25 to 28. The gateway only sends, so it never needs the copy.
+ * The normal retry receipt still goes out.
+ */
+export const NO_PHONE_RESEND = { get: () => true, set: () => true, del: () => 0, flushAll: () => undefined };
+
 export class GatewayFailure extends Error {
   constructor(code, status) { super(code); this.code = code; this.status = status; }
 }
@@ -98,7 +106,7 @@ export class SessionManager {
     this.sessions.set(id, record);
     this.unopened.delete(id);
 
-    const sock = makeWASocket({ ...(version ? { version } : {}), auth: state, browser: Browsers.macOS('Upward'), printQRInTerminal: false, syncFullHistory: false, markOnlineOnConnect: false, generateHighQualityLinkPreview: false });
+    const sock = makeWASocket({ ...(version ? { version } : {}), auth: state, browser: Browsers.macOS('Upward'), printQRInTerminal: false, syncFullHistory: false, markOnlineOnConnect: false, generateHighQualityLinkPreview: false, placeholderResendCache: NO_PHONE_RESEND });
     record.sock = sock;
     sock.ev.on('creds.update', saveCreds);
     sock.ev.on('connection.update', async update => {

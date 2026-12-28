@@ -159,6 +159,12 @@ async function uploadToMux({ filepath, mimetype, originalFilename, tokenId, toke
 
 // ---- Express Setup
 
+// One failed background task (a WhatsApp reply nobody waits for, a dropped connection) must not stop every sign-in,
+// upload and webhook on this service. It is logged and the service goes on; a thrown exception still restarts it.
+process.on('unhandledRejection', (reason) => {
+  console.error('[unhandled rejection]', reason instanceof Error ? reason.stack : reason);
+});
+
 const app = express();
 
 // ---- Security hardening (CASA): safe, header-only changes ------------------------------------------
@@ -394,13 +400,19 @@ app.post('/upload', (req, res) => {
   req.on('aborted', () => { /* ... */ });
 
   form.parse(req, async (err, fields, files) => {
-    if (err) { /* ... handle error ... */ return; }
-    
+    if (err) {
+      console.error('Upload could not be read:', err.message);
+      if (!res.headersSent) res.status(err.httpCode || 400).json({ error: 'The file could not be received. Please try again.' });
+      return;
+    }
+
+    const received = Object.values(files).flat().filter(Boolean);
     try {
+      if (!received.length) return res.status(400).json({ error: 'No file was sent.' });
       const uploaded = (files.file && files.file[0]) || files[Object.keys(files)[0]][0];
       const { filepath, originalFilename, mimetype, size } = uploaded;
       const timestamp = Date.now();
-      const safeName = originalFilename.replace(/[^\w.\-]/g, '_');
+      const safeName = (originalFilename || 'file').replace(/[^\w.\-]/g, '_');
 
       // 1. Extract Member ID
       const memberUniqueId = Array.isArray(fields.member_unique_id) 
@@ -434,8 +446,6 @@ app.post('/upload', (req, res) => {
         result = { wasabi_url: url };
       }
 
-      await fs.unlink(filepath).catch(() => { });
-
       res.status(200).json({
         ok: true,
         filename: originalFilename,
@@ -446,6 +456,9 @@ app.post('/upload', (req, res) => {
     } catch (e) {
       console.error('Upload error:', e);
       res.status(500).json({ error: e.message });
+    } finally {
+      // Also after a failure, so failed uploads do not fill the disk.
+      await Promise.all(received.map((f) => fs.unlink(f.filepath).catch(() => { })));
     }
   });
 });
@@ -1329,452 +1342,8 @@ app.get('/login/tokeninfo/zoom/v2', (req, res) => {
 
 
 
-// ==========================================
-// TRIPLE-ROUTE DISPATCHED ZOOM WEBHOOKS (SPLIT PIPELINES)
-// ==========================================
-
-const ZOOM_WEBHOOK_SECRET_TOKEN = process.env.ZOOM_WEBHOOK_SECRET_TOKEN;
-const ZOOM_WEBHOOK_VERCEL_SECRET_TOKEN = process.env.ZOOM_WEBHOOK_VERCEL_SECRET_TOKEN;
-
-// 1. Live Environment Endpoints (Bubble)
-const BUBBLE_SUMMARY_LIVE = 'https://upward.page/api/1.1/wf/receive_zoom_summary';
-const BUBBLE_RECORDING_LIVE = 'https://upward.page/api/1.1/wf/receive_zoom_recording';
-const BUBBLE_TRANSCRIPT_LIVE = 'https://upward.page/api/1.1/wf/receive_zoom_recording_transcript';
-
-// 2. Test Environment Endpoints (Bubble)
-const BUBBLE_SUMMARY_TEST = 'https://upward.page/version-test/api/1.1/wf/receive_zoom_summary';
-const BUBBLE_RECORDING_TEST = 'https://upward.page/version-test/api/1.1/wf/receive_zoom_recording';
-const BUBBLE_TRANSCRIPT_TEST = 'https://upward.page/version-test/api/1.1/wf/receive_zoom_recording_transcript';
-
-// 3. Vercel Environment Endpoints (New)
-const VERCEL_SUMMARY = 'https://tryupward.page/api/public/hooks/zoom-summary';
-const VERCEL_RECORDING = 'https://tryupward.page/api/public/hooks/zoom-recording';
-const VERCEL_TRANSCRIPT = 'https://tryupward.page/api/public/hooks/zoom-transcript';
-
-// Toggle this flag to true/false to enable/disable forwarding to the version-test environment
-const SEND_TO_TEST_VERSION = true;
-
-// Toggle this flag to true/false to enable/disable forwarding to Vercel
-const SEND_TO_VERCEL = true;
-
-// Isolated deduplication caches to prevent pipelines from blocking each other
-const processedSummariesCache = new Set();
-const processedVideosCache = new Set();
-const processedTranscriptsCache = new Set();
-
-/**
- * Helper to dispatch payloads to multiple targets: Bubble Live, Bubble Test, and Vercel.
- */
-async function postToDestinations({ bubbleLive, bubbleTest, vercelEndpoint, payload, pipelineName }) {
-  // Dispatch to Live Bubble database
-  // try {
-  //   console.log(`[Outbox] Dispatching ${pipelineName} to BUBBLE LIVE endpoint: ${bubbleLive}`);
-  //   const liveRes = await axios.post(bubbleLive, payload, {
-  //     headers: {
-  //       'Content-Type': 'application/json',
-  //       'Authorization': `Bearer ${process.env.BUBBLE_AUTH_SECRET}`
-  //     }
-  //   });
-  //   console.log(`[Outbox] Bubble Live Response [Status ${liveRes.status}]:`, JSON.stringify(liveRes.data));
-  // } catch (err) {
-  //   console.error(`[Outbox Error] Error posting ${pipelineName} to Live Bubble:`, err.response?.data || err.message);
-  // }
-
-  // Dispatch to Version-Test Bubble database (if toggle is active)
-  // if (SEND_TO_TEST_VERSION) {
-  //   try {
-  //     console.log(`[Outbox] Dispatching ${pipelineName} to BUBBLE TEST endpoint: ${bubbleTest}`);
-  //     const testRes = await axios.post(bubbleTest, payload, {
-  //       headers: {
-  //         'Content-Type': 'application/json',
-  //         'Authorization': `Bearer ${process.env.BUBBLE_AUTH_SECRET}`
-  //       }
-  //     });
-  //     console.log(`[Outbox] Bubble Test Response [Status ${testRes.status}]:`, JSON.stringify(testRes.data));
-  //   } catch (err) {
-  //     console.error(`[Outbox Error] Error posting ${pipelineName} to Test Bubble:`, err.response?.data || err.message);
-  //   }
-  // }
-
-  // Dispatch to Vercel API Endpoints (if toggle is active)
-  if (SEND_TO_VERCEL && vercelEndpoint) {
-    try {
-      console.log(`[Outbox] Dispatching ${pipelineName} to VERCEL endpoint: ${vercelEndpoint}`);
-      const vercelRes = await axios.post(vercelEndpoint, payload, {
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${process.env.VERCEL_AUTH_SECRET || process.env.BUBBLE_AUTH_SECRET}`,
-          'x-zoom-webhook-secret': ZOOM_WEBHOOK_VERCEL_SECRET_TOKEN
-        }
-      });
-      console.log(`[Outbox] Vercel Response [Status ${vercelRes.status}]:`, JSON.stringify(vercelRes.data));
-    } catch (err) {
-      console.error(`[Outbox Error] Error posting ${pipelineName} to Vercel:`, err.response?.data || err.message);
-    }
-  }
-}
-
-/**
- * Helper to retry Axios requests if they fail with a 401 or 403 (Zoom server sync lag)
- */
-async function axiosWithRetry(config, maxRetries = 4, delayMs = 5000) {
-  let currentDelay = delayMs;
-  for (let attempt = 1; attempt <= maxRetries; attempt++) {
-    try {
-      return await axios(config);
-    } catch (error) {
-      const status = error.response?.status;
-      if ((status === 401 || status === 403) && attempt < maxRetries) {
-        console.warn(
-          `[Zoom Webhook] Got status ${status} (sync delay). Retrying in ${currentDelay / 1000}s... (Attempt ${attempt}/${maxRetries})`
-        );
-        await new Promise((resolve) => setTimeout(resolve, currentDelay));
-        currentDelay *= 1.5;
-      } else {
-        throw error;
-      }
-    }
-  }
-}
-
-/**
- * Parses WebVTT transcript file into clean JSON string
- */
-function parseVttToJSON(vttText) {
-  if (!vttText) return '[]';
-  const lines = vttText.split(/\r?\n/);
-  const parsedLines = [];
-  let currentEntry = null;
-
-  const timeRegex = /^(\d{2}:\d{2}:\d{2}\.\d{3}|\d{2}:\d{2}\.\d{3}) -->/;
-
-  for (let line of lines) {
-    line = line.trim();
-    if (!line) continue;
-
-    if (timeRegex.test(line)) {
-      const startTime = line.split(' --> ')[0];
-      const timeParts = startTime.split(':');
-      let displayTime = '';
-      if (timeParts.length === 3) {
-        const hours = timeParts[0];
-        const minutes = timeParts[1];
-        const seconds = timeParts[2].split('.')[0];
-        displayTime = hours !== '00' ? `${hours}:${minutes}:${seconds}` : `${minutes}:${seconds}`;
-      } else {
-        displayTime = startTime.split('.')[0];
-      }
-
-      currentEntry = {
-        time: displayTime,
-        speaker: 'Unknown',
-        text: ''
-      };
-      continue;
-    }
-
-    if (currentEntry) {
-      if (line.includes(':')) {
-        const splitIdx = line.indexOf(':');
-        currentEntry.speaker = line.substring(0, splitIdx).trim();
-        currentEntry.text = line.substring(splitIdx + 1).trim();
-      } else {
-        currentEntry.text = line;
-      }
-      parsedLines.push(currentEntry);
-      currentEntry = null;
-    }
-  }
-  return JSON.stringify(parsedLines);
-}
-
-/**
- * Streams MP4 from Zoom, resolves CDN redirect, uploads to Mux, and cleans up
- */
-async function streamZoomToMux({ downloadUrl, downloadToken, originalFilename, hostEmail }) {
-  const fsSync = typeof require !== 'undefined' ? require('fs') : await import('fs');
-  const fsPromises = fsSync.promises || fsSync;
-
-  const tempDir = typeof UPLOAD_DIR !== 'undefined' ? UPLOAD_DIR : os.tmpdir();
-  const uniqueId = Date.now() + '_' + Math.random().toString(36).substring(2, 11);
-  const tempPath = path.join(tempDir, `zoom_${uniqueId}_temp.mp4`);
-
-  console.log(`[Zoom Mux] Attempting redirect resolution for file: ${originalFilename}`);
-
-  const redirectRes = await axiosWithRetry({
-    method: 'get',
-    url: downloadUrl,
-    headers: { Authorization: `Bearer ${downloadToken}` },
-    maxRedirects: 0,
-    validateStatus: (status) => status === 302 || (status >= 200 && status < 300)
-  });
-
-  const finalDownloadUrl = redirectRes.headers.location;
-  if (!finalDownloadUrl) {
-    throw new Error('Could not resolve redirect location header from Zoom CDN');
-  }
-
-  console.log(`[Zoom Mux] Final secure URL obtained. Beginning stream to local temp file...`);
-
-  const downloadRes = await axios({
-    method: 'get',
-    url: finalDownloadUrl,
-    responseType: 'stream'
-  });
-
-  const writer = fsSync.createWriteStream(tempPath);
-  downloadRes.data.pipe(writer);
-
-  await new Promise((resolve, reject) => {
-    writer.on('finish', resolve);
-    writer.on('error', reject);
-  });
-
-  console.log(`[Zoom Mux] Temp file written successfully. Fetching credentials for host: ${hostEmail}`);
-
-  // Triggers your perfectly-working uploadToMux helper function
-  const muxCredentials = await getMuxCredentials(hostEmail);
-  const uploadResult = await uploadToMux({
-    filepath: tempPath,
-    mimetype: 'video/mp4',
-    originalFilename,
-    tokenId: muxCredentials.id,
-    tokenSecret: muxCredentials.secret
-  });
-
-  await fsPromises.unlink(tempPath).catch((err) => {
-    console.error(`[Zoom Mux] Failed to delete temp file ${tempPath}:`, err.message);
-  });
-
-  return uploadResult;
-}
-
-// ==========================================
-// EXPRESS ROUTE HANDLER
-// ==========================================
-app.post('/webhooks/zoom', async (req, res) => {
-  try {
-    // 1. Zoom Endpoint URL Validation Challenge
-    if (req.body.event === 'endpoint.url_validation') {
-      const plainToken = req.body.payload?.plainToken;
-      if (!plainToken) return res.status(400).send('Missing plainToken');
-
-      const hashForValidation = crypto
-        .createHmac('sha256', ZOOM_WEBHOOK_SECRET_TOKEN)
-        .update(plainToken)
-        .digest('hex');
-
-      console.log('[Webhook Router] URL validation challenge parsed successfully');
-      return res.status(200).json({
-        plainToken: plainToken,
-        encryptedToken: hashForValidation
-      });
-    }
-
-    // 2. Acknowledge Zoom event immediately to prevent retries
-    res.status(200).send('EVENT_RECEIVED');
-
-    const { event, payload } = req.body;
-    if (!payload || !payload.object) return;
-
-    // --- Dynamic Field Mapping based on Event Type ---
-    let meetingId = '';
-    let meetingUuid = '';
-    let meetingTopic = '';
-    let startTime = '';
-
-    if (event === 'meeting.summary_completed') {
-      meetingId = payload.object.meeting_id;
-      meetingUuid = payload.object.meeting_uuid;
-      meetingTopic = payload.object.meeting_topic || '';
-      startTime = payload.object.meeting_start_time || '';
-    } else {
-      meetingId = payload.object.id;
-      meetingUuid = payload.object.uuid;
-      meetingTopic = payload.object.topic || '';
-      startTime = payload.object.start_time || '';
-    }
-
-    // ==========================================
-    // HANDLER: meeting.summary_completed
-    // ==========================================
-    if (event === 'meeting.summary_completed') {
-      const cacheKey = `summary_${meetingId}`;
-
-      // Deduplication check for Summary pipeline
-      if (processedSummariesCache.has(cacheKey)) {
-        console.log(`[Webhook Router] Ignoring duplicate Summary trigger for key: ${cacheKey}`);
-        return;
-      }
-      processedSummariesCache.add(cacheKey);
-      setTimeout(() => processedSummariesCache.delete(cacheKey), 15000); // 15s lock
-
-      console.log(`[Webhook Router] Processing event "${event}" for Meeting ID: ${meetingId}`);
-
-      let rawSummary = payload.summary_content || payload.object.summary_content || '';
-      let summaryDocUrl = payload.summary_doc_url || payload.object.summary_doc_url || '';
-
-      if (typeof rawSummary === 'object' && rawSummary !== null) {
-        console.log('[Webhook Router] Summary is a JSON object. Parsing fields to Markdown...');
-        const summaryText = rawSummary.summary || '';
-        const nextSteps = Array.isArray(rawSummary.next_steps) 
-          ? rawSummary.next_steps.map((step) => `* ${step}`).join('\n') 
-          : '';
-        rawSummary = `${summaryText}\n\n### Next Steps:\n${nextSteps}`.trim();
-      }
-
-      const summaryPayload = {
-        meeting_id: meetingId,
-        meeting_uuid: meetingUuid,
-        meeting_topic: meetingTopic,
-        start_time: startTime,
-        summary_content: rawSummary,
-        summary_doc_url: summaryDocUrl
-      };
-
-      console.log(`[Webhook Router] Forwarding Summary Payload...`);
-      await postToDestinations({
-        bubbleLive: BUBBLE_SUMMARY_LIVE,
-        bubbleTest: BUBBLE_SUMMARY_TEST,
-        vercelEndpoint: VERCEL_SUMMARY,
-        payload: summaryPayload,
-        pipelineName: 'Summary'
-      });
-    }
-
-    // ==========================================
-    // HANDLER: recording.completed OR recording.transcript_completed
-    // ==========================================
-    if (event === 'recording.completed' || event === 'recording.transcript_completed') {
-      const files = payload.object.recording_files || [];
-      const videoFile = files.find((f) => f.file_type === 'MP4');
-      const transcriptFile = files.find((f) => f.file_type === 'TRANSCRIPT');
-
-      const downloadToken = 
-        req.body.download_token || 
-        payload.download_token || 
-        req.body.payload?.download_token || 
-        payload.object?.download_token || 
-        '';
-
-      if (!downloadToken) {
-        console.error('[Webhook Router] Error: download_token was empty in the payload');
-        return;
-      }
-
-      // 1. Process Video Pathway (recording.completed)
-      if (event === 'recording.completed' && videoFile) {
-        const cacheKey = `video_${meetingId}`;
-        
-        if (processedVideosCache.has(cacheKey)) {
-          console.log(`[Webhook Router] Ignoring duplicate Video trigger for key: ${cacheKey}`);
-        } else {
-          processedVideosCache.add(cacheKey);
-          setTimeout(() => processedVideosCache.delete(cacheKey), 15000); // 15s lock
-
-          console.log(`[Webhook Router] Processing MP4 video recording for Meeting ID: ${meetingId}`);
-          const directVideoUrl = `${videoFile.download_url}?token=${downloadToken}`;
-          let muxUploadId = '';
-
-          try {
-            const muxResult = await streamZoomToMux({
-              downloadUrl: videoFile.download_url,
-              downloadToken,
-              originalFilename: `${meetingTopic || 'zoom_recording'}_${meetingId}.mp4`,
-              hostEmail: payload.object.host_email
-            });
-            
-            muxUploadId = muxResult?.mux_upload_id || '';
-            console.log(`[Webhook Router] Mux Direct Upload initiated. Successfully mapped ID: ${muxUploadId}`);
-          } catch (err) {
-            console.error('[Webhook Router] Failed streaming Video recording to Mux:', err.message);
-          }
-
-          const recordingPayload = {
-            meeting_id: meetingId,
-            meeting_uuid: meetingUuid,
-            meeting_topic: meetingTopic,
-            start_time: startTime,
-            mux_upload_id: muxUploadId,
-            video_url: directVideoUrl
-          };
-
-          console.log(`\n--- [OUTGOING VIDEO PAYLOAD] ---`);
-          console.log(JSON.stringify(recordingPayload, null, 2));
-          console.log('------------------------------------\n');
-
-          await postToDestinations({
-            bubbleLive: BUBBLE_RECORDING_LIVE,
-            bubbleTest: BUBBLE_RECORDING_TEST,
-            vercelEndpoint: VERCEL_RECORDING,
-            payload: recordingPayload,
-            pipelineName: 'Video Recording'
-          });
-        }
-      }
-
-      // 2. Process Transcript Pathway (recording.completed OR recording.transcript_completed)
-      if (transcriptFile) {
-        const cacheKey = `transcript_${meetingId}`;
-
-        if (processedTranscriptsCache.has(cacheKey)) {
-          console.log(`[Webhook Router] Ignoring duplicate Transcript trigger for key: ${cacheKey}`);
-        } else {
-          processedTranscriptsCache.add(cacheKey);
-          setTimeout(() => processedTranscriptsCache.delete(cacheKey), 15000); // 15s lock
-
-          console.log(`[Webhook Router] Processing VTT transcript file for Meeting ID: ${meetingId}`);
-          let transcriptJson = '[]';
-
-          try {
-            console.log(`[Webhook Router] Resolving transcript redirect with retry logic...`);
-            const transcriptRedirectRes = await axiosWithRetry({
-              method: 'get',
-              url: transcriptFile.download_url,
-              headers: { Authorization: `Bearer ${downloadToken}` },
-              maxRedirects: 0,
-              validateStatus: (status) => status === 302 || (status >= 200 && status < 300)
-            });
-
-            const finalTranscriptUrl = transcriptRedirectRes.headers.location;
-            if (finalTranscriptUrl) {
-              console.log(`[Webhook Router] Downloading resolved transcript stream...`);
-              const vttRes = await axios({ method: 'get', url: finalTranscriptUrl });
-              transcriptJson = parseVttToJSON(vttRes.data);
-            }
-          } catch (err) {
-            console.error('[Webhook Router] Failed retrieving VTT transcript:', err.message);
-          }
-
-          const transcriptPayload = {
-            meeting_id: meetingId,
-            meeting_uuid: meetingUuid,
-            meeting_topic: meetingTopic,
-            start_time: startTime,
-            transcript_json: transcriptJson
-          };
-
-          console.log(`\n--- [OUTGOING TRANSCRIPT PAYLOAD] ---`);
-          console.log(JSON.stringify(transcriptPayload, null, 2));
-          console.log('------------------------------------\n');
-
-          await postToDestinations({
-            bubbleLive: BUBBLE_TRANSCRIPT_LIVE,
-            bubbleTest: BUBBLE_TRANSCRIPT_TEST,
-            vercelEndpoint: VERCEL_TRANSCRIPT,
-            payload: transcriptPayload,
-            pipelineName: 'Transcript'
-          });
-        }
-      }
-    }
-
-  } catch (error) {
-    console.error('[Webhook Router] Error routing Zoom webhook events:', error.message);
-  }
-});
-
-
+// Zoom meeting webhooks (summaries, recordings, transcripts) are handled by the app itself since 2026-12-28, at
+// /api/companion/zoom/webhook on the companion domain. This service no longer receives them or copies recordings.
 
 
 /////////////////////////////////////////////////////
